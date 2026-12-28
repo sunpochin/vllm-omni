@@ -26,6 +26,7 @@ from vllm.config import LoRAConfig as VllmLoRAConfig
 from vllm.config import ParallelConfig as VllmParallelConfig
 from vllm.config import ProfilerConfig as VllmProfilerConfig
 from vllm.config import SchedulerConfig as VllmSchedulerConfig
+from vllm.config import StructuredOutputsConfig as VllmStructuredOutputsConfig
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni import platforms
@@ -944,13 +945,142 @@ def test_from_pipeline_config_rejects_explicit_unowned_engine_cli_fields(cli_ove
 
 
 def test_from_pipeline_config_accepts_frontend_consumed_reasoning_parser():
-    """The API worker consumes --reasoning-parser, so stages must not claim it."""
+    """--reasoning-parser is forwarded into the text-output stage's structured_outputs_config."""
     omni_config = _from_pipeline_key(
         "qwen3_omni_moe_thinker_only",
         cli_overrides={"reasoning_parser": "qwen3"},
     )
 
-    assert omni_config.stage_by_id(0) is not None
+    stage0 = omni_config.stage_by_id(0)
+    assert stage0.structured_outputs_config == VllmStructuredOutputsConfig(reasoning_parser="qwen3")
+
+
+@pytest.mark.parametrize(
+    ("model_type", "expected_stage_ids"),
+    [
+        ("qwen3_omni_moe_thinker_only", {0}),
+        ("qwen3_omni_moe_resumable", {0}),
+        ("aura_omni", {1}),
+        ("bagel", {0}),
+        ("qwen3_tts", set()),
+    ],
+)
+@pytest.mark.parametrize("serve_scoped", [False, True], ids=["direct", "serve"])
+def test_reasoning_parser_targets_only_text_output_llm_stages(
+    model_type: str, expected_stage_ids: set[int], serve_scoped: bool
+):
+    cli_overrides: dict[str, object] = {
+        "reasoning_parser": "qwen3",
+        "reasoning_parser_plugin": "/tmp/custom_reasoning.py",
+    }
+    if serve_scoped:
+        cli_overrides[SERVE_CLI_SCOPE_KEY] = True
+
+    omni_config = _from_pipeline_key(model_type, cli_overrides=cli_overrides)
+
+    expected = VllmStructuredOutputsConfig(
+        reasoning_parser="qwen3",
+        reasoning_parser_plugin="/tmp/custom_reasoning.py",
+    )
+    for stage in omni_config.stage_configs:
+        if stage.stage_id in expected_stage_ids:
+            assert stage.structured_outputs_config == expected
+        else:
+            assert stage.structured_outputs_config is None
+
+
+def test_reasoning_parser_with_stage_id_in_serve_mode_does_not_reject_non_text_stage():
+    omni_config = _from_pipeline_key(
+        "qwen3_omni_moe_resumable",
+        cli_overrides={SERVE_CLI_SCOPE_KEY: True, "stage_id": 1, "reasoning_parser": "qwen3"},
+    )
+
+    assert omni_config.stage_by_id(0).structured_outputs_config == VllmStructuredOutputsConfig(reasoning_parser="qwen3")
+    assert omni_config.stage_by_id(1).structured_outputs_config is None
+    assert omni_config.stage_by_id(2).structured_outputs_config is None
+
+
+def test_empty_reasoning_parser_leaves_structured_outputs_config_unset():
+    omni_config = _from_pipeline_key(
+        "qwen3_omni_moe_thinker_only",
+        cli_overrides={"reasoning_parser": ""},
+    )
+
+    assert omni_config.stage_by_id(0).structured_outputs_config is None
+
+
+def test_structured_outputs_config_stage_override_and_merge_precedence():
+    pipeline = _resolve_pipeline_or_skip("qwen3_omni_moe_thinker_only")
+
+    # Stage-scoped structured_outputs_config works directly without error.
+    stage_only = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        cli_overrides={"stage_0_structured_outputs_config": {"reasoning_parser": "qwen3"}},
+    )
+    assert stage_only.stage_by_id(0).structured_outputs_config == VllmStructuredOutputsConfig(reasoning_parser="qwen3")
+
+    # Global --reasoning-parser merges with stage-scoped backend settings.
+    merged_stage_cli = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        cli_overrides={
+            "reasoning_parser": "qwen3",
+            "stage_0_structured_outputs_config": {"backend": "xgrammar"},
+        },
+    )
+    assert merged_stage_cli.stage_by_id(0).structured_outputs_config == VllmStructuredOutputsConfig(
+        backend="xgrammar", reasoning_parser="qwen3"
+    )
+
+    # Explicit stage-scoped reasoning_parser takes precedence over global --reasoning-parser.
+    explicit_stage_parser = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        cli_overrides={
+            "reasoning_parser": "qwen3",
+            "stage_0_structured_outputs_config": {"reasoning_parser": "deepseek_r1"},
+        },
+    )
+    assert explicit_stage_parser.stage_by_id(0).structured_outputs_config == VllmStructuredOutputsConfig(
+        reasoning_parser="deepseek_r1"
+    )
+
+    # Global --reasoning-parser overrides deploy YAML reasoning_parser while keeping deploy backend.
+    for deploy_soc in (
+        {"backend": "xgrammar", "reasoning_parser": "deepseek_r1"},
+        VllmStructuredOutputsConfig(backend="xgrammar", reasoning_parser="deepseek_r1"),
+    ):
+        deploy = DeployConfig(
+            stages=[StageDeployConfig(stage_id=0, engine_extras={"structured_outputs_config": deploy_soc})]
+        )
+        merged_deploy = VllmOmniConfig.from_pipeline_config(
+            pipeline,
+            user_deploy_config=deploy,
+            cli_overrides={"reasoning_parser": "qwen3"},
+        )
+        assert merged_deploy.stage_by_id(0).structured_outputs_config == VllmStructuredOutputsConfig(
+            backend="xgrammar", reasoning_parser="qwen3"
+        )
+
+
+def test_structured_outputs_config_rejected_on_diffusion_stage():
+    with pytest.raises(ValueError, match=r"structured_outputs_config"):
+        _from_pipeline_key(
+            "hunyuan_image3_dit",
+            cli_overrides={"stage_0_structured_outputs_config": {"backend": "xgrammar"}},
+        )
+
+
+def test_structured_outputs_config_survives_stage_config_serialization():
+    omni_config = _from_pipeline_key(
+        "qwen3_omni_moe_thinker_only",
+        cli_overrides={"reasoning_parser": "qwen3"},
+    )
+    stage0 = omni_config.stage_by_id(0)
+
+    round_tripped = ForkingPickler.loads(ForkingPickler.dumps(stage0))
+    assert round_tripped.structured_outputs_config == VllmStructuredOutputsConfig(reasoning_parser="qwen3")
+
+    serialized = _serialize_stage_config(stage0)
+    assert serialized["structured_outputs_config"]["reasoning_parser"] == "qwen3"
 
 
 @pytest.mark.parametrize(
@@ -2394,6 +2524,9 @@ def test_vllm_omni_stage_config_public_fields_use_typed_stage_realizations():
         # engine: the Talker K-step block is read by the engine, not unpacked
         # structurally like the other stage configs.
         "speculative_config",
+        # Structured outputs config (including reasoning_parser propagated to
+        # text-output LLM stages for grammar deferral during thinking).
+        "structured_outputs_config",
     }
     assert "diffusion_config" not in public_fields
     assert {f.name for f in fields(VllmOmniDiffusionStageConfig)} == public_fields | {"diffusion_config"}
@@ -2420,17 +2553,22 @@ def test_runtime_config_fields_match_structured_runtime_scope():
 def test_upstream_config_compatible_fields_materialize_mapping_inputs():
     compilation_config = {"backend": "eager"}
     profiler_config = {"profiler": "cuda"}
+    structured_outputs_config = {"backend": "xgrammar", "reasoning_parser": "qwen3"}
 
     stage_config = VllmOmniARStageConfig(
         stage_pipeline_config=_resolve_pipeline_or_skip("qwen3_tts").stages[0],
         compilation_config=compilation_config,
         profiler_config=profiler_config,
+        structured_outputs_config=structured_outputs_config,
     )
 
     assert isinstance(stage_config.compilation_config, VllmCompilationConfig)
     assert stage_config.compilation_config.backend == "eager"
     assert isinstance(stage_config.profiler_config, VllmProfilerConfig)
     assert stage_config.profiler_config.profiler == "cuda"
+    assert isinstance(stage_config.structured_outputs_config, VllmStructuredOutputsConfig)
+    assert stage_config.structured_outputs_config.backend == "xgrammar"
+    assert stage_config.structured_outputs_config.reasoning_parser == "qwen3"
 
 
 def test_upstream_config_compatible_fields_validate_mapping_inputs():
@@ -2439,20 +2577,28 @@ def test_upstream_config_compatible_fields_validate_mapping_inputs():
             stage_pipeline_config=_resolve_pipeline_or_skip("qwen3_tts").stages[0],
             profiler_config={"delay_iterations": -1},
         )
+    with pytest.raises(ValidationError):
+        VllmOmniARStageConfig(
+            stage_pipeline_config=_resolve_pipeline_or_skip("qwen3_tts").stages[0],
+            structured_outputs_config={"backend": "xgrammar", "disable_additional_properties": True},
+        )
 
 
 def test_upstream_config_compatible_fields_keep_prebuilt_config_types():
     compilation_config = VllmCompilationConfig(backend="eager")
     profiler_config = VllmProfilerConfig(profiler="cuda")
+    structured_outputs_config = VllmStructuredOutputsConfig(backend="xgrammar", reasoning_parser="qwen3")
 
     stage_config = VllmOmniARStageConfig(
         stage_pipeline_config=_resolve_pipeline_or_skip("qwen3_tts").stages[0],
         compilation_config=compilation_config,
         profiler_config=profiler_config,
+        structured_outputs_config=structured_outputs_config,
     )
 
     assert stage_config.compilation_config is compilation_config
     assert stage_config.profiler_config is profiler_config
+    assert stage_config.structured_outputs_config is structured_outputs_config
 
 
 def test_sub_config_fields_match_structured_scopes():

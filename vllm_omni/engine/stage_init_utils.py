@@ -1259,6 +1259,7 @@ def _project_omni_stage_engine_args(
         "kernel_config",
         "profiler_config",
         "speculative_config",
+        "structured_outputs_config",
         "weight_transfer_config",
     ):
         value = getattr(stage_config, name, None)

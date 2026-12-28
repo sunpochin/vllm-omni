@@ -21,6 +21,7 @@ from vllm.config import LoadConfig as VllmLoadConfig
 from vllm.config import ParallelConfig as VllmParallelConfig
 from vllm.config import ProfilerConfig as VllmProfilerConfig
 from vllm.config import SchedulerConfig as VllmSchedulerConfig
+from vllm.config import StructuredOutputsConfig as VllmStructuredOutputsConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.models.utils import extract_layer_index
 
@@ -493,6 +494,7 @@ def test_typed_llm_engine_args_preserve_upstream_config_objects(tmp_path, stage_
     pipeline, deploy, model = _engine_arg_inputs(tmp_path)
     compilation_config = VllmCompilationConfig(backend="eager")
     profiler_config = VllmProfilerConfig(profiler="cuda")
+    structured_outputs_config = VllmStructuredOutputsConfig(backend="xgrammar", reasoning_parser="qwen3")
     stage_prefix = f"stage_{stage_id}_"
     omni_config = VllmOmniConfig.from_pipeline_config(
         pipeline,
@@ -501,6 +503,7 @@ def test_typed_llm_engine_args_preserve_upstream_config_objects(tmp_path, stage_
             "model": model,
             f"{stage_prefix}compilation_config": compilation_config,
             f"{stage_prefix}profiler_config": profiler_config,
+            f"{stage_prefix}structured_outputs_config": structured_outputs_config,
         },
     )
 
@@ -516,6 +519,53 @@ def test_typed_llm_engine_args_preserve_upstream_config_objects(tmp_path, stage_
     assert isinstance(typed_args["profiler_config"], VllmProfilerConfig)
     assert typed_args["profiler_config"] is not stage_config.profiler_config
     assert typed_args["profiler_config"].profiler == "cuda"
+
+    assert isinstance(stage_config.structured_outputs_config, VllmStructuredOutputsConfig)
+    assert isinstance(typed_args["structured_outputs_config"], VllmStructuredOutputsConfig)
+    assert typed_args["structured_outputs_config"] is not stage_config.structured_outputs_config
+    assert typed_args["structured_outputs_config"].backend == "xgrammar"
+    assert typed_args["structured_outputs_config"].reasoning_parser == "qwen3"
+
+
+def test_reasoning_parser_reaches_text_stage_omni_engine_args(tmp_path):
+    pipeline, deploy, model = _engine_arg_inputs(tmp_path)
+    pipeline = replace(
+        pipeline,
+        stages=tuple(
+            replace(stage, final_output=True, final_output_type="text") if stage.stage_id == 0 else stage
+            for stage in pipeline.stages
+        ),
+    )
+    omni_config = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        user_deploy_config=copy.deepcopy(deploy),
+        cli_overrides={
+            "model": model,
+            "reasoning_parser": "qwen3",
+            "reasoning_parser_plugin": "/tmp/custom_reasoning.py",
+        },
+    )
+
+    thinker_args = build_engine_args_dict_from_omni_stage_config(omni_config.stage_by_id(0), model)
+    codec_args = build_engine_args_dict_from_omni_stage_config(omni_config.stage_by_id(1), model)
+
+    assert thinker_args["structured_outputs_config"] == VllmStructuredOutputsConfig(
+        reasoning_parser="qwen3",
+        reasoning_parser_plugin="/tmp/custom_reasoning.py",
+    )
+    assert "structured_outputs_config" not in codec_args
+
+    thinker_filtered = stage_init_utils.filter_dataclass_kwargs(OmniEngineArgs, thinker_args)
+    thinker_filtered["worker_cls"] = "vllm_omni.worker.gpu_ar_worker.GPUARWorker"
+    thinker_engine_args = OmniEngineArgs(**thinker_filtered)
+    thinker_soc = thinker_engine_args.create_structured_outputs_config()
+    assert thinker_soc.reasoning_parser == "qwen3"
+    assert thinker_soc.reasoning_parser_plugin == "/tmp/custom_reasoning.py"
+
+    codec_filtered = stage_init_utils.filter_dataclass_kwargs(OmniEngineArgs, codec_args)
+    codec_filtered["worker_cls"] = "vllm_omni.worker.gpu_generation_worker.GPUGenerationWorker"
+    codec_engine_args = OmniEngineArgs(**codec_filtered)
+    assert codec_engine_args.create_structured_outputs_config().reasoning_parser == ""
 
 
 @pytest.mark.parametrize("adapter_path", [None, "pipeline.CustomSchedulingMetadataAdapter"])
