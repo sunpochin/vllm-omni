@@ -111,8 +111,6 @@ _NON_STAGE_ENGINE_CLI_FIELDS = frozenset(
         "model_tag",
         "omni",
         "output_modalities",
-        # Consumed by the API server and forwarded selectively to text-output
-        # LLM stages rather than broadcast to every stage.
         "reasoning_parser",
         "reasoning_parser_plugin",
         "stage_id",
@@ -454,8 +452,8 @@ def _merge_reasoning_parser_into_structured_outputs_config(
 ) -> Mapping[str, object] | VllmStructuredOutputsConfig | None:
     """Propagate top-level reasoning parser CLI flags into structured outputs config.
 
-    Mirrors upstream ``EngineArgs.create_structured_outputs_config()`` without
-    clobbering an explicit parser already set on ``structured_outputs_config``.
+    Matches ``api_server.py`` by filling unset fields without clobbering an
+    explicit parser already set on ``structured_outputs_config``.
     """
     parser = reasoning_parser or ""
     plugin = reasoning_parser_plugin or ""

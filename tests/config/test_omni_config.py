@@ -1012,14 +1012,12 @@ def test_empty_reasoning_parser_leaves_structured_outputs_config_unset():
 def test_structured_outputs_config_stage_override_and_merge_precedence():
     pipeline = _resolve_pipeline_or_skip("qwen3_omni_moe_thinker_only")
 
-    # Stage-scoped structured_outputs_config works directly without error.
     stage_only = VllmOmniConfig.from_pipeline_config(
         pipeline,
         cli_overrides={"stage_0_structured_outputs_config": {"reasoning_parser": "qwen3"}},
     )
     assert stage_only.stage_by_id(0).structured_outputs_config == VllmStructuredOutputsConfig(reasoning_parser="qwen3")
 
-    # Global --reasoning-parser merges with stage-scoped backend settings.
     merged_stage_cli = VllmOmniConfig.from_pipeline_config(
         pipeline,
         cli_overrides={
@@ -1031,7 +1029,6 @@ def test_structured_outputs_config_stage_override_and_merge_precedence():
         backend="xgrammar", reasoning_parser="qwen3"
     )
 
-    # Explicit stage-scoped reasoning_parser takes precedence over global --reasoning-parser.
     explicit_stage_parser = VllmOmniConfig.from_pipeline_config(
         pipeline,
         cli_overrides={
@@ -1043,7 +1040,35 @@ def test_structured_outputs_config_stage_override_and_merge_precedence():
         reasoning_parser="deepseek_r1"
     )
 
-    # Global --reasoning-parser overrides deploy YAML reasoning_parser while keeping deploy backend.
+    prebuilt_without_parser = VllmStructuredOutputsConfig(backend="xgrammar")
+    merged_prebuilt = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        cli_overrides={
+            "reasoning_parser": "qwen3",
+            "reasoning_parser_plugin": "/tmp/custom_reasoning.py",
+            "stage_0_structured_outputs_config": prebuilt_without_parser,
+        },
+    )
+    assert merged_prebuilt.stage_by_id(0).structured_outputs_config == VllmStructuredOutputsConfig(
+        backend="xgrammar",
+        reasoning_parser="qwen3",
+        reasoning_parser_plugin="/tmp/custom_reasoning.py",
+    )
+    assert prebuilt_without_parser.reasoning_parser == ""
+    assert prebuilt_without_parser.reasoning_parser_plugin == ""
+
+    prebuilt_with_parser = VllmStructuredOutputsConfig(backend="xgrammar", reasoning_parser="deepseek_r1")
+    preserved_prebuilt = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        cli_overrides={
+            "reasoning_parser": "qwen3",
+            "stage_0_structured_outputs_config": prebuilt_with_parser,
+        },
+    )
+    assert preserved_prebuilt.stage_by_id(0).structured_outputs_config == VllmStructuredOutputsConfig(
+        backend="xgrammar", reasoning_parser="deepseek_r1"
+    )
+
     for deploy_soc in (
         {"backend": "xgrammar", "reasoning_parser": "deepseek_r1"},
         VllmStructuredOutputsConfig(backend="xgrammar", reasoning_parser="deepseek_r1"),
@@ -2524,8 +2549,6 @@ def test_vllm_omni_stage_config_public_fields_use_typed_stage_realizations():
         # engine: the Talker K-step block is read by the engine, not unpacked
         # structurally like the other stage configs.
         "speculative_config",
-        # Structured outputs config (including reasoning_parser propagated to
-        # text-output LLM stages for grammar deferral during thinking).
         "structured_outputs_config",
     }
     assert "diffusion_config" not in public_fields
