@@ -6,6 +6,7 @@ import gc
 import sys
 import types
 import weakref
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -13,98 +14,89 @@ from pytest_mock import MockerFixture
 
 from tests.helpers.mark import hardware_test
 
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.layers.norm import LayerNorm, RMSNorm
+
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
-
-# ── Import tests ──
-
-
-@pytest.mark.cpu
-def test_layernorm_import():
-    """Verify LayerNorm can be imported from the norm module."""
-    from vllm_omni.diffusion.layers.norm import LayerNorm  # noqa: F401
+_NORM_NAMES = [
+    pytest.param("LayerNorm", id="layernorm"),
+    pytest.param("RMSNorm", id="rmsnorm"),
+]
 
 
-@pytest.mark.cpu
-def test_rmsnorm_import():
-    """Verify RMSNorm can be imported from the norm module."""
-    from vllm_omni.diffusion.layers.norm import RMSNorm  # noqa: F401
+def _get_norm_cls(norm_name: str) -> "type[LayerNorm] | type[RMSNorm]":
+    from vllm_omni.diffusion.layers.norm import LayerNorm, RMSNorm
 
-
-# ── LayerNorm tests ──
+    return {"LayerNorm": LayerNorm, "RMSNorm": RMSNorm}[norm_name]
 
 
 @pytest.mark.cpu
-def test_layernorm_forward_shape():
-    """LayerNorm produces correct output shapes."""
-    from vllm_omni.diffusion.layers.norm import LayerNorm
+@pytest.mark.parametrize("norm_name", _NORM_NAMES)
+def test_norm_import(norm_name: str) -> None:
+    """Verify LayerNorm and RMSNorm can be imported from the norm module."""
+    from vllm_omni.diffusion.layers import norm as norm_mod
 
-    dim = 64
-    batch = 2
-    seq_len = 4
-    norm = LayerNorm(dim)
+    assert hasattr(norm_mod, norm_name)
 
-    x = torch.randn(batch, seq_len, dim)
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param((2, 4, 64), id="3d"),
+        pytest.param((2, 64), id="2d"),
+        pytest.param((1, 16, 4096), id="large_dim"),
+        pytest.param((1, 1, 64), id="single_element_batch"),
+    ],
+)
+@pytest.mark.parametrize("norm_name", _NORM_NAMES)
+def test_norm_forward_shape(norm_name: str, shape: tuple[int, ...]) -> None:
+    """Norm layers preserve input shapes across 2D, 3D, large dim, and batch-size-1 inputs."""
+    dim = shape[-1]
+    norm = _get_norm_cls(norm_name)(dim)
+
+    x = torch.randn(*shape)
     out = norm(x)
 
-    assert out.shape == (batch, seq_len, dim)
+    assert out.shape == shape
 
 
 @pytest.mark.cpu
-def test_layernorm_forward_shape_2d():
-    """LayerNorm works with 2D input tensors."""
-    from vllm_omni.diffusion.layers.norm import LayerNorm
-
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pytest.param(torch.float32, id="fp32"),
+        pytest.param(torch.float16, id="fp16"),
+        pytest.param(torch.bfloat16, id="bf16"),
+    ],
+)
+@pytest.mark.parametrize("norm_name", _NORM_NAMES)
+def test_norm_preserves_dtype(norm_name: str, dtype: torch.dtype) -> None:
+    """Norm layers preserve float32, float16, and bfloat16 input dtypes."""
     dim = 64
-    batch = 2
-    norm = LayerNorm(dim)
+    norm = _get_norm_cls(norm_name)(dim)
 
-    x = torch.randn(batch, dim)
+    x = torch.randn(2, 4, dim, dtype=dtype)
     out = norm(x)
 
-    assert out.shape == (batch, dim)
+    assert out.dtype == dtype
 
 
 @pytest.mark.cpu
-def test_layernorm_preserves_dtype_fp32():
-    """LayerNorm preserves float32 dtype."""
-    from vllm_omni.diffusion.layers.norm import LayerNorm
+@pytest.mark.parametrize(
+    ("norm_name", "eps_attr"),
+    [
+        pytest.param("LayerNorm", "eps", id="layernorm"),
+        pytest.param("RMSNorm", "variance_epsilon", id="rmsnorm"),
+    ],
+)
+def test_norm_custom_eps(norm_name: str, eps_attr: str) -> None:
+    """Norm layers accept and store a custom epsilon value."""
+    eps = 1e-5
+    norm = _get_norm_cls(norm_name)(64, eps=eps)
 
-    dim = 64
-    norm = LayerNorm(dim)
-
-    x = torch.randn(2, 4, dim, dtype=torch.float32)
-    out = norm(x)
-
-    assert out.dtype == torch.float32
-
-
-@pytest.mark.cpu
-def test_layernorm_preserves_dtype_fp16():
-    """LayerNorm preserves float16 dtype."""
-    from vllm_omni.diffusion.layers.norm import LayerNorm
-
-    dim = 64
-    norm = LayerNorm(dim)
-
-    x = torch.randn(2, 4, dim, dtype=torch.float16)
-    out = norm(x)
-
-    assert out.dtype == torch.float16
-
-
-@pytest.mark.cpu
-def test_layernorm_preserves_dtype_bf16():
-    """LayerNorm preserves bfloat16 dtype."""
-    from vllm_omni.diffusion.layers.norm import LayerNorm
-
-    dim = 64
-    norm = LayerNorm(dim)
-
-    x = torch.randn(2, 4, dim, dtype=torch.bfloat16)
-    out = norm(x)
-
-    assert out.dtype == torch.bfloat16
+    assert getattr(norm, eps_attr) == eps
 
 
 @pytest.mark.cpu
@@ -122,18 +114,6 @@ def test_layernorm_without_elementwise_affine():
     out = norm(x)
 
     assert out.shape == (2, 4, dim)
-
-
-@pytest.mark.cpu
-def test_layernorm_custom_eps():
-    """LayerNorm accepts custom epsilon value."""
-    from vllm_omni.diffusion.layers.norm import LayerNorm
-
-    dim = 64
-    eps = 1e-5
-    norm = LayerNorm(dim, eps=eps)
-
-    assert norm.eps == eps
 
 
 @pytest.mark.cpu
@@ -214,91 +194,6 @@ def test_rmsnorm_eps_is_read_only_alias():
     assert norm.eps == 1e-5
     with pytest.raises(AttributeError):
         norm.eps = 0.0
-
-
-@pytest.mark.cpu
-def test_rmsnorm_forward_shape():
-    """RMSNorm produces correct output shapes."""
-    from vllm_omni.diffusion.layers.norm import RMSNorm
-
-    hidden_size = 64
-    batch = 2
-    seq_len = 4
-    norm = RMSNorm(hidden_size)
-
-    x = torch.randn(batch, seq_len, hidden_size)
-    out = norm(x)
-
-    assert out.shape == (batch, seq_len, hidden_size)
-
-
-@pytest.mark.cpu
-def test_rmsnorm_forward_shape_2d():
-    """RMSNorm works with 2D input tensors."""
-    from vllm_omni.diffusion.layers.norm import RMSNorm
-
-    hidden_size = 64
-    batch = 2
-    norm = RMSNorm(hidden_size)
-
-    x = torch.randn(batch, hidden_size)
-    out = norm(x)
-
-    assert out.shape == (batch, hidden_size)
-
-
-@pytest.mark.cpu
-def test_rmsnorm_preserves_dtype_fp32():
-    """RMSNorm preserves float32 dtype."""
-    from vllm_omni.diffusion.layers.norm import RMSNorm
-
-    hidden_size = 64
-    norm = RMSNorm(hidden_size)
-
-    x = torch.randn(2, 4, hidden_size, dtype=torch.float32)
-    out = norm(x)
-
-    assert out.dtype == torch.float32
-
-
-@pytest.mark.cpu
-def test_rmsnorm_preserves_dtype_fp16():
-    """RMSNorm preserves float16 dtype."""
-    from vllm_omni.diffusion.layers.norm import RMSNorm
-
-    hidden_size = 64
-    norm = RMSNorm(hidden_size)
-
-    x = torch.randn(2, 4, hidden_size, dtype=torch.float16)
-    out = norm(x)
-
-    assert out.dtype == torch.float16
-
-
-@pytest.mark.cpu
-def test_rmsnorm_preserves_dtype_bf16():
-    """RMSNorm preserves bfloat16 dtype."""
-    from vllm_omni.diffusion.layers.norm import RMSNorm
-
-    hidden_size = 64
-    norm = RMSNorm(hidden_size)
-
-    x = torch.randn(2, 4, hidden_size, dtype=torch.bfloat16)
-    out = norm(x)
-
-    assert out.dtype == torch.bfloat16
-
-
-@pytest.mark.cpu
-def test_rmsnorm_custom_eps():
-    """RMSNorm accepts custom epsilon value."""
-    from vllm_omni.diffusion.layers.norm import RMSNorm
-
-    hidden_size = 64
-    eps = 1e-5
-    norm = RMSNorm(hidden_size, eps=eps)
-
-    assert norm.variance_epsilon == eps
 
 
 @pytest.mark.cpu
@@ -574,7 +469,14 @@ def test_rmsnorm_npu_mixed_residual_dtypes_preserve_promotion(
 
 
 @pytest.mark.cpu
-def test_rmsnorm_forward_cuda_does_not_call_fused_during_compile(mocker: MockerFixture) -> None:
+@pytest.mark.parametrize(
+    "forward_method",
+    [
+        pytest.param("forward_cuda", id="cuda"),
+        pytest.param("forward_hip", id="hip"),
+    ],
+)
+def test_rmsnorm_does_not_call_fused_during_compile(mocker: MockerFixture, forward_method: str) -> None:
     """Regression: _forward_fused must not be called during torch.compile tracing.
 
     Under HSDP, RMSNorm.weight is a DTensor. Accessing .data on a DTensor inside
@@ -594,28 +496,7 @@ def test_rmsnorm_forward_cuda_does_not_call_fused_during_compile(mocker: MockerF
     mock_fused = mocker.patch.object(norm, "_forward_fused", wraps=norm._forward_fused)
     mocker.patch("torch.compiler.is_compiling", return_value=True)
 
-    out = norm.forward_cuda(x)
-
-    mock_fused.assert_not_called()
-    assert out.shape == x.shape
-
-
-@pytest.mark.cpu
-def test_rmsnorm_forward_hip_does_not_call_fused_during_compile(mocker: MockerFixture) -> None:
-    """Regression: same guard must be present in forward_hip.
-
-    forward_hip is the entry point on ROCm (AMD GPU). It must behave identically
-    to forward_cuda with respect to the is_compiling() guard.
-    """
-    from vllm_omni.diffusion.layers.norm import RMSNorm
-
-    norm = RMSNorm(hidden_size=64)
-    x = torch.randn(2, 4, 64)
-
-    mock_fused = mocker.patch.object(norm, "_forward_fused", wraps=norm._forward_fused)
-    mocker.patch("torch.compiler.is_compiling", return_value=True)
-
-    out = norm.forward_hip(x)
+    out = getattr(norm, forward_method)(x)
 
     mock_fused.assert_not_called()
     assert out.shape == x.shape
@@ -667,31 +548,20 @@ def test_rmsnorm_matches_reference_implementation():
 
 
 @pytest.mark.cpu
-def test_layernorm_inherits_from_customop():
-    """LayerNorm inherits from CustomOp for platform dispatch."""
+@pytest.mark.parametrize("norm_name", _NORM_NAMES)
+def test_norm_inherits_from_customop(norm_name: str) -> None:
+    """Norm layers inherit from CustomOp for platform dispatch."""
     from vllm_omni.diffusion.layers.custom_op import CustomOp
-    from vllm_omni.diffusion.layers.norm import LayerNorm
 
-    norm = LayerNorm(64)
+    norm = _get_norm_cls(norm_name)(64)
     assert isinstance(norm, CustomOp)
 
 
 @pytest.mark.cpu
-def test_rmsnorm_inherits_from_customop():
-    """RMSNorm inherits from CustomOp for platform dispatch."""
-    from vllm_omni.diffusion.layers.custom_op import CustomOp
-    from vllm_omni.diffusion.layers.norm import RMSNorm
-
-    norm = RMSNorm(64)
-    assert isinstance(norm, CustomOp)
-
-
-@pytest.mark.cpu
-def test_layernorm_has_platform_methods():
-    """LayerNorm has forward methods for each platform."""
-    from vllm_omni.diffusion.layers.norm import LayerNorm
-
-    norm = LayerNorm(64)
+@pytest.mark.parametrize("norm_name", _NORM_NAMES)
+def test_norm_has_platform_methods(norm_name: str) -> None:
+    """Norm layers expose forward methods for each platform."""
+    norm = _get_norm_cls(norm_name)(64)
 
     assert hasattr(norm, "forward_cuda")
     assert hasattr(norm, "forward_hip")
@@ -701,104 +571,16 @@ def test_layernorm_has_platform_methods():
 
 
 @pytest.mark.cpu
-def test_rmsnorm_has_platform_methods():
-    """RMSNorm has forward methods for each platform."""
-    from vllm_omni.diffusion.layers.norm import RMSNorm
-
-    norm = RMSNorm(64)
-
-    assert hasattr(norm, "forward_cuda")
-    assert hasattr(norm, "forward_hip")
-    assert hasattr(norm, "forward_xpu")
-    assert hasattr(norm, "forward_npu")
-    assert hasattr(norm, "forward_native")
-
-
-@pytest.mark.cpu
-def test_layernorm_forward_native_directly():
-    """LayerNorm.forward_native can be called directly."""
-    from vllm_omni.diffusion.layers.norm import LayerNorm
-
+@pytest.mark.parametrize("norm_name", _NORM_NAMES)
+def test_norm_forward_native_directly(norm_name: str) -> None:
+    """Norm layers' forward_native can be called directly."""
     dim = 64
-    norm = LayerNorm(dim)
+    norm = _get_norm_cls(norm_name)(dim)
     x = torch.randn(2, 4, dim)
 
     out = norm.forward_native(x)
 
     assert out.shape == (2, 4, dim)
-
-
-@pytest.mark.cpu
-def test_rmsnorm_forward_native_directly():
-    """RMSNorm.forward_native can be called directly."""
-    from vllm_omni.diffusion.layers.norm import RMSNorm
-
-    hidden_size = 64
-    norm = RMSNorm(hidden_size)
-    x = torch.randn(2, 4, hidden_size)
-
-    out = norm.forward_native(x)
-
-    assert out.shape == (2, 4, hidden_size)
-
-
-# ── Edge case tests ──
-
-
-@pytest.mark.cpu
-def test_layernorm_with_large_dim():
-    """LayerNorm works with large hidden dimensions."""
-    from vllm_omni.diffusion.layers.norm import LayerNorm
-
-    dim = 4096
-    norm = LayerNorm(dim)
-    x = torch.randn(1, 16, dim)
-
-    out = norm(x)
-
-    assert out.shape == (1, 16, dim)
-
-
-@pytest.mark.cpu
-def test_rmsnorm_with_large_dim():
-    """RMSNorm works with large hidden dimensions."""
-    from vllm_omni.diffusion.layers.norm import RMSNorm
-
-    hidden_size = 4096
-    norm = RMSNorm(hidden_size)
-    x = torch.randn(1, 16, hidden_size)
-
-    out = norm(x)
-
-    assert out.shape == (1, 16, hidden_size)
-
-
-@pytest.mark.cpu
-def test_layernorm_with_single_element_batch():
-    """LayerNorm works with batch size of 1."""
-    from vllm_omni.diffusion.layers.norm import LayerNorm
-
-    dim = 64
-    norm = LayerNorm(dim)
-    x = torch.randn(1, 1, dim)
-
-    out = norm(x)
-
-    assert out.shape == (1, 1, dim)
-
-
-@pytest.mark.cpu
-def test_rmsnorm_with_single_element_batch():
-    """RMSNorm works with batch size of 1."""
-    from vllm_omni.diffusion.layers.norm import RMSNorm
-
-    hidden_size = 64
-    norm = RMSNorm(hidden_size)
-    x = torch.randn(1, 1, hidden_size)
-
-    out = norm(x)
-
-    assert out.shape == (1, 1, hidden_size)
 
 
 # ── Fused vs Native correctness tests ──
